@@ -1,33 +1,30 @@
 # Connect 4
 
-This small online app lets you play against a Connect 4 agent that I created for Kaggle's [ConnectX](https://www.kaggle.com/competitions/connectx/overview) competition.
+**Play it here: [corentindetilly.fr/connect4](https://www.corentindetilly.fr/connect4/)**
 
+A Connect 4 game against an AI, which grew out of my agent for Kaggle's [ConnectX](https://www.kaggle.com/competitions/connectx/overview) competition.
 
-## Summary
+## About this repository
 
-The main idea for this project was to create an agent capable of playing connect4 using Minimax algorithm with alpha-beta pruning. I later created this app with a slightly less potent but faster-running version of my agent for demonstration purposes. The game allows you to play against it and test your skills.
+The game has had two versions:
 
-## Features
+- **The original, in this repository**: a Python app built with Streamlit. The AI looks a limited number of moves ahead and estimates the positions it reaches. It is no longer the version online.
+- **The current one, on [my site](https://www.corentindetilly.fr/connect4/)**: a rewrite around a perfect solver, in Rust compiled to WebAssembly, that runs in the browser. Its code is not in this repository; the page explains how it works.
 
-- Play against an AI agent in a Connect 4 game.
-- Interactive and dynamic game interface using Streamlit.
-- AI uses Minimax algorithm with limited depth for an enjoyable experience.
+## How the original works
 
-## Technical Details
+- **Bitboards**: each player's pieces are stored in one integer, so checking for four in a row takes a few bit shifts.
+- **Minimax with alpha-beta pruning**: the search deepens one move at a time until its time budget is spent, trying the centre columns first and remembering the positions it has met in a transposition table.
+- **Heuristic evaluation**: positions at the end of the search are scored by counting the open lines of two and three pieces, with a bonus for the centre column.
+- **Two engines**: the search is written in Rust (`rust_engine/`, called from Python through PyO3), with a Python version in `App.py` used when the Rust module is not installed.
 
-- **Streamlit**: The entire UI is built using Streamlit, making it easy to create and manage the interactive components.
-- **Minimax Algorithm**: The AI uses the Minimax algorithm with alpha-beta pruning to decide its moves.
-- **Heuristic Evaluation**: A simplified heuristic is used for the AI's decision-making process.
+## Run it locally
 
-## Dependencies
+With Python 3.10 or later, on Linux x86-64:
 
-- streamlit
-- numpy
-- random
-- math
+```bash
+pip install -r requirements.txt
+streamlit run App.py
+```
 
-## Usage
-
-The game is accessible here: [Connect 4](https://connect4.streamlit.app/)
-
-have fun!
+`requirements.txt` installs the Rust engine from the wheel in `wheels/`, built for Linux x86-64 only. On another system, install Streamlit alone (`pip install streamlit`) to play against the Python engine, or build the Rust one with `pip install ./rust_engine` (needs a Rust toolchain).

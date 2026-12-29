@@ -1,14 +1,24 @@
-import streamlit as st
-import time
-import math
-from typing import List, Tuple, Optional
+"""Connect 4 against a minimax agent, as a Streamlit app.
 
-# Rust engine (optional, near-instant AI)
+This is the original version of the game. The current one, a perfect solver
+running in the browser, is at https://www.corentindetilly.fr/connect4/
+"""
+
+import logging
+import math
+import time
+from typing import List, Optional, Tuple
+
+import streamlit as st
+
+# Rust engine (optional, near-instant AI); without it, the Python minimax plays
 try:
     import connect4_engine as _rust
     _HAS_RUST = True
 except ImportError:
     _HAS_RUST = False
+
+logger = logging.getLogger(__name__)
 
 # ----------------------------
 #       Global Constants
@@ -20,7 +30,10 @@ WINDOW_LENGTH = 4
 EMPTY = 0
 PLAYER_PIECE = 1
 AI_PIECE = 2
-MAX_DEPTH = 14  # AI search depth (iterative deepening will use 1..MAX_DEPTH)
+MAX_DEPTH = 14  # Python search depth (iterative deepening will use 1..MAX_DEPTH)
+PYTHON_TIME_BUDGET = 2.0  # seconds, after which the Python search goes no deeper
+RUST_TIME_BUDGET_MS = 500
+MAX_CACHE_SIZE = 1_000_000  # positions
 WIN_SCORE = 1_000_000  # Base score for winning positions
 
 # Transposition table entry types
@@ -34,55 +47,30 @@ COLUMN_ORDER = [3, 2, 4, 1, 5, 0, 6]
 # Streamlit Page Configuration
 st.set_page_config(page_title='Connect 4 AI', page_icon='🔴')
 
-# Precompute all window masks
+def window_mask(row: int, col: int, row_step: int, col_step: int) -> int:
+    """Mask of the WINDOW_LENGTH cells starting at (row, col) in the given direction."""
+    mask = 0
+    for i in range(WINDOW_LENGTH):
+        mask |= 1 << ((col + i * col_step) * COL_HEIGHT + row + i * row_step)
+    return mask
+
 def generate_window_masks() -> List[int]:
+    """Masks of every possible four-in-a-row on the board."""
+    directions = [(0, 1), (1, 0), (1, 1), (-1, 1)]  # horizontal, vertical, both diagonals
     masks = []
-    # Horizontal windows
-    for row in range(ROW_COUNT):
-        for col in range(COLUMN_COUNT - 3):
-            mask = 0
-            for i in range(WINDOW_LENGTH):
-                pos = (col + i) * COL_HEIGHT + row
-                mask |= (1 << pos)
-            masks.append(mask)
-    # Vertical windows
-    for col in range(COLUMN_COUNT):
-        for row in range(ROW_COUNT - 3):
-            mask = 0
-            for i in range(WINDOW_LENGTH):
-                pos = col * COL_HEIGHT + (row + i)
-                mask |= (1 << pos)
-            masks.append(mask)
-    # Positive diagonal (bottom-left to top-right)
-    for row in range(ROW_COUNT - 3):
-        for col in range(COLUMN_COUNT - 3):
-            mask = 0
-            for i in range(WINDOW_LENGTH):
-                pos = (col + i) * COL_HEIGHT + (row + i)
-                mask |= (1 << pos)
-            masks.append(mask)
-    # Negative diagonal (top-left to bottom-right)
-    for row in range(3, ROW_COUNT):
-        for col in range(COLUMN_COUNT - 3):
-            mask = 0
-            for i in range(WINDOW_LENGTH):
-                pos = (col + i) * COL_HEIGHT + (row - i)
-                mask |= (1 << pos)
-            masks.append(mask)
+    for row_step, col_step in directions:
+        for row in range(ROW_COUNT):
+            for col in range(COLUMN_COUNT):
+                last_row = row + (WINDOW_LENGTH - 1) * row_step
+                last_col = col + (WINDOW_LENGTH - 1) * col_step
+                if 0 <= last_row < ROW_COUNT and last_col < COLUMN_COUNT:
+                    masks.append(window_mask(row, col, row_step, col_step))
     return masks
 
 WINDOW_MASKS = generate_window_masks()
 
-# Precompute a mask for the center column (for bonus scoring)
-def generate_center_mask() -> int:
-    center_col = COLUMN_COUNT // 2
-    mask = 0
-    for row in range(ROW_COUNT):
-        pos = center_col * COL_HEIGHT + row
-        mask |= (1 << pos)
-    return mask
-
-CENTER_MASK = generate_center_mask()
+# Mask of the center column (for bonus scoring)
+CENTER_MASK = ((1 << ROW_COUNT) - 1) << (COLUMN_COUNT // 2 * COL_HEIGHT)
 
 class Connect4Game:
     """
@@ -99,7 +87,7 @@ class Connect4Game:
         self.winner: Optional[int] = None
         # turn: 0 means player's turn; 1 means AI's turn.
         self.turn = 0
-        # Cache for minimax: key -> (depth, best_col, score)
+        # Cache for minimax: (player_board, ai_board) -> (depth, best_col, score, flag)
         self.cache = {}
 
     # ---------------
@@ -157,11 +145,11 @@ class Connect4Game:
         m = board & (board >> COL_HEIGHT)
         if m & (m >> (2 * COL_HEIGHT)):
             return True
-        # Diagonal (bottom-left to top-right)
+        # Diagonal (top-left to bottom-right)
         m = board & (board >> (COL_HEIGHT - 1))
         if m & (m >> (2 * (COL_HEIGHT - 1))):
             return True
-        # Diagonal (top-left to bottom-right)
+        # Diagonal (bottom-left to top-right)
         m = board & (board >> (COL_HEIGHT + 1))
         if m & (m >> (2 * (COL_HEIGHT + 1))):
             return True
@@ -300,7 +288,7 @@ class Connect4Game:
             flag = LOWERBOUND
         else:
             flag = EXACT
-        if len(self.cache) > 1_000_000:
+        if len(self.cache) > MAX_CACHE_SIZE:
             self.cache.clear()
         self.cache[board_key] = (depth, best_col, value, flag)
         return best_col, value
@@ -308,75 +296,56 @@ class Connect4Game:
     # ---------------
     #   Turn Management
     # ---------------
+    def play(self, col: int, piece: int) -> None:
+        """Drop a piece, then end the game or pass the turn."""
+        self.drop_piece(col, piece)
+        if self.winning_move(piece):
+            self.game_over = True
+            self.winner = piece
+        elif self.is_board_full():
+            self.game_over = True
+        else:
+            self.turn = 1 if piece == PLAYER_PIECE else 0
+
     def handle_player_move(self, col: int) -> None:
         if not self.game_over and self.turn == 0 and self.is_valid_location(col):
-            self.drop_piece(col, PLAYER_PIECE)
-            if self.winning_move(PLAYER_PIECE):
-                self.game_over = True
-                self.winner = PLAYER_PIECE
-            elif self.is_board_full():
-                self.game_over = True
-            else:
-                self.turn = 1  # Switch to AI
-            st.session_state["game"] = self
+            self.play(col, PLAYER_PIECE)
             st.rerun()
 
     def ai_move(self) -> None:
         if not self.game_over and self.turn == 1:
-            valid = self.get_valid_locations()
-            if not valid:
-                self.game_over = True
-                st.session_state["game"] = self
-                st.rerun()
-                return
-
-            # Check for immediate winning move (instant response)
-            for col in valid:
-                self.drop_piece(col, AI_PIECE)
-                if self.winning_move(AI_PIECE):
-                    self.game_over = True
-                    self.winner = AI_PIECE
-                    st.session_state["game"] = self
-                    st.rerun()
-                    return
-                self.undo_move(col, AI_PIECE)
-
-            if _HAS_RUST:
-                # Rust engine path (near-instant)
-                if "rust_engine" not in st.session_state:
-                    st.session_state["rust_engine"] = _rust.Engine(ROW_COUNT, COLUMN_COUNT, WINDOW_LENGTH)
-                    print("[connect4] ENGINE=RUST", flush=True)
-                engine = st.session_state["rust_engine"]
-                best_col = int(engine.find_best_move_bb(
-                    self.ai_board, self.player_board, self.heights, 500
-                ))
-            else:
-                # Python fallback
-                if not hasattr(self, '_logged_py'):
-                    print("[connect4] ENGINE=PYTHON", flush=True)
-                    self._logged_py = True
-                best_col = valid[0]
-                start_time = time.time()
-                for d in range(1, MAX_DEPTH + 1):
-                    col, score = self.minimax(d, -math.inf, math.inf, True)
-                    if col is not None:
-                        best_col = col
-                    if score >= WIN_SCORE:
-                        break
-                    if time.time() - start_time > 2.0:
-                        break
-
-            if self.is_valid_location(best_col):
-                self.drop_piece(best_col, AI_PIECE)
-                if self.winning_move(AI_PIECE):
-                    self.game_over = True
-                    self.winner = AI_PIECE
-                elif self.is_board_full():
-                    self.game_over = True
-                else:
-                    self.turn = 0
-            st.session_state["game"] = self
+            self.play(self.choose_ai_column(), AI_PIECE)
             st.rerun()
+
+    def choose_ai_column(self) -> int:
+        # Check for immediate winning move (instant response)
+        for col in self.get_valid_locations():
+            self.drop_piece(col, AI_PIECE)
+            wins = self.winning_move(AI_PIECE)
+            self.undo_move(col, AI_PIECE)
+            if wins:
+                return col
+        return self.search_with_rust() if _HAS_RUST else self.search_with_python()
+
+    def search_with_rust(self) -> int:
+        if "rust_engine" not in st.session_state:
+            st.session_state["rust_engine"] = _rust.Engine(ROW_COUNT, COLUMN_COUNT, WINDOW_LENGTH)
+            logger.info("Playing with the Rust engine")
+        return int(st.session_state["rust_engine"].find_best_move_bb(
+            self.ai_board, self.player_board, self.heights, RUST_TIME_BUDGET_MS
+        ))
+
+    def search_with_python(self) -> int:
+        """Iterative deepening: search one level deeper until the time is up."""
+        best_col = self.get_valid_locations()[0]
+        start_time = time.time()
+        for depth in range(1, MAX_DEPTH + 1):
+            col, score = self.minimax(depth, -math.inf, math.inf, True)
+            if col is not None:
+                best_col = col
+            if score >= WIN_SCORE or time.time() - start_time > PYTHON_TIME_BUDGET:
+                break
+        return best_col
 
     # ---------------
     #   Board Display
@@ -386,6 +355,8 @@ class Connect4Game:
         with st.expander("CONNECT 4"):
             st.write("""
             Hello and welcome to my Connect 4 AI demonstrator,
+
+            **A new version, with a perfect solver, is on [corentindetilly.fr](https://www.corentindetilly.fr/connect4/).**
 
             This simple Python/Streamlit app allows you to play against an agent that I created for the [ConnectX](https://www.kaggle.com/competitions/connectx/leaderboard) Kaggle competition. My best submission consistently ranked in the Top 20 on the leaderboard (Top 10%).
 
@@ -397,15 +368,15 @@ class Connect4Game:
 
             Have fun!
 
-            Corentin de Tilly - [LinkedIn](https://www.linkedin.com/in/corentin-de-tilly/?locale=en_US) - [GitHub](https://github.com/Tcha182) - [CV](https://resume-corentindetilly.streamlit.app/)
+            Corentin de Tilly - [LinkedIn](https://www.linkedin.com/in/corentin-de-tilly/?locale=en_US) - [GitHub](https://github.com/Tcha182) - [CV](https://www.corentindetilly.fr/)
 
             """)
 
         col1, col2 = st.columns([1, 1])
-        if col1.button('New Game (You Start)', use_container_width=True):
+        if col1.button('New Game (You Start)', width='stretch'):
             st.session_state["game"] = Connect4Game()
             st.rerun()
-        if col2.button('New Game (AI Starts)', use_container_width=True):
+        if col2.button('New Game (AI Starts)', width='stretch'):
             new_game = Connect4Game()
             new_game.turn = 1
             st.session_state["game"] = new_game
@@ -415,7 +386,7 @@ class Connect4Game:
         drop_columns = st.columns(COLUMN_COUNT)
         for c in range(COLUMN_COUNT):
             disabled = (not self.is_valid_location(c) or self.game_over or (self.turn == 1))
-            if drop_columns[c].button('🔻', key=f"drop_col_{c}", disabled=disabled, use_container_width=True):
+            if drop_columns[c].button('🔻', key=f"drop_col_{c}", disabled=disabled, width='stretch'):
                 self.handle_player_move(c)
 
         # Draw the board (top row to bottom)
